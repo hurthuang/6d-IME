@@ -643,6 +643,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         # 偏好：toggle 循環包含的模式，從 NVDA config 載入
         self._enabled_modes: list = self._load_enabled_modes()
 
+        self._paused_by: set = set()   # 暫停豪點的附加元件（見 pause）
+
         self._old_kd = winInputHook.keyDownCallback
         self._old_ku = winInputHook.keyUpCallback
         winInputHook.keyDownCallback = self._on_key_down
@@ -658,6 +660,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         winInputHook.keyUpCallback   = self._old_ku
         self._restore_brl_table()
         self._restore_orig_ime(announce=False)
+
+    # ── 給別的附加元件用：暫停／恢復 ─────────────────────────
+    # 別的附加元件有自己收六點鍵的輸入框時（例：nemethWord 的 Nemeth 輸入框），
+    # 呼叫 pause(名稱) 讓豪點暫時完全不動作：鍵盤、點字顯示器的點字鍵都放行，
+    # 也不切輸入法；模式不變，全部 resume 後照原本的模式繼續。
+    # 用法：p.pause('nemethWord') … p.resume('nemethWord')；p.isPaused() 查狀態。
+
+    def pause(self, owner='other'):
+        if not self._paused_by:
+            self._reset_state()
+            self._clear_handler_buf()
+        self._paused_by.add(owner)
+        log.debug(f'6d-IME: pause by {owner!r} → {self._paused_by!r}')
+
+    def resume(self, owner='other'):
+        self._paused_by.discard(owner)
+        log.debug(f'6d-IME: resume by {owner!r} → {self._paused_by!r}')
+
+    def isPaused(self):
+        return bool(self._paused_by)
 
     # ── Config 持久化 ────────────────────────────────────
     _CFG_SECTION = '6dIME'
@@ -849,6 +871,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     script_display_nemeth.category = '豪點輸入法'
 
     def getScript(self, gesture):
+        if self._paused_by:
+            return None
         script = super().getScript(gesture)
         # 空白＋點134 只在電腦點字模式接管；其他時候回傳 None，
         # NVDA 會接著交給點顯器原本的功能
@@ -1197,7 +1221,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def event_foreground(self, obj, nextHandler):
         # 有些程式可能各自記住輸入法，注音模式下換視窗時再確認一次
         if self._mode in _ZH_MODES:
-            wx.CallLater(100, self._ensure_ms_bopomofo)
+            # 暫停中不切輸入法；換到暫停豪點的視窗時它可能晚一點才呼叫 pause，所以到時候再看
+            wx.CallLater(100, lambda: self._paused_by or self._ensure_ms_bopomofo())
         nextHandler()
 
     def _enter_key(self, send_newline, *args):
@@ -1384,7 +1409,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     gas(0x5B) & 0x8000 or gas(0x5C) & 0x8000)
 
     def _on_key_down(self, vkCode, scanCode, extended, injected):
-        if injected:
+        if injected or self._paused_by:
             return self._old_kd(vkCode, scanCode, extended, injected)
         # 有修飾鍵（Ctrl / Alt / Win）時完全放行，不干擾快捷鍵
         if self._has_modifier():
