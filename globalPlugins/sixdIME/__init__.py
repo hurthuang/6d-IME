@@ -38,6 +38,7 @@ import louis
 import queueHandler
 import speech
 import ui
+import keyboardHandler
 import winInputHook
 import wx
 
@@ -629,6 +630,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         # _eng_contracted：目前 table 是否為縮寫表（決定上字時機）
         self._eng_buf        = []   # List[int]
         self._eng_buf_text   = ''
+        # _eng_start：_eng_buf 裡從這裡開始是還沒變成文字的方（組字區；縮寫表一律是 0）
+        self._eng_start      = 0
         self._eng_contracted = False
         self._eng_table_path = []   # 傳給 louis.backTranslate 的 table 路徑清單
 
@@ -1238,6 +1241,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             queueHandler.queueFunction(queueHandler.eventQueue, _send_vk, 0x0D, 0x1C)   # VK_RETURN 給 IME
             return
         self._ime_composing = False
+        if self._mode in _ENG_MODES and not self._nemeth_sub:
+            # 組字中的字先送出（不加空白），再換行
+            queueHandler.queueFunction(queueHandler.eventQueue, self._eng_flush)
         queueHandler.queueFunction(queueHandler.eventQueue, send_newline, *args)
 
     def _flush_before_mode_change(self):
@@ -1262,8 +1268,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 _send_vk(0x0D, 0x1C)   # VK_RETURN，送給仍關聯中的 IME
         elif self._mode in _ENG_MODES:
             if self._eng_buf:
-                self._eng_buf      = []
-                self._eng_buf_text = ''
+                self._eng_clear()
 
     def _set_mode(self, mode):
         old = self._mode
@@ -1387,6 +1392,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._ime_composing = False   # 注音模式：是否已送出注音鍵但尚未確認
         self._eng_buf       = []
         self._eng_buf_text  = ''
+        self._eng_start     = 0
         self._nemeth_sub    = False
         self._nemeth_buf    = []
         self._sd_buf        = []      # 縮點：等第二方的第一方（聲母）
@@ -1396,6 +1402,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         # 清除點字顯示器的 untranslated 狀態
         try:
             brailleInput.handler.untranslatedBraille = ''
+            brailleInput.handler.untranslatedCursorPos = 0
             brailleInput.handler.updateDisplay()
         except Exception:
             pass
@@ -1405,14 +1412,30 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     @staticmethod
     def _has_modifier():
         gas = ctypes.windll.user32.GetAsyncKeyState
-        return bool(gas(0x11) & 0x8000 or gas(0x12) & 0x8000 or
-                    gas(0x5B) & 0x8000 or gas(0x5C) & 0x8000)
+        if (gas(0x11) & 0x8000 or gas(0x12) & 0x8000 or
+                gas(0x5B) & 0x8000 or gas(0x5C) & 0x8000):
+            return True
+        # NVDA 鍵被 NVDA 自己攔下，GetAsyncKeyState 看不到，要問 NVDA（含相黏鍵）
+        try:
+            return any(keyboardHandler.isNVDAModifierKey(vk, ext)
+                       for vk, ext in tuple(keyboardHandler.currentModifiers))
+        except Exception:
+            return False
+
+    def _key_held(self, scanCode):
+        """這個鍵是不是按下時被豪點攔截、還沒放開。"""
+        if scanCode == SCAN_SPACE:
+            return self._space_down
+        bit = {SCAN_A: 1 << 6, SCAN_SEMI: 1 << 7}.get(scanCode) or _BRL_KEY_SCAN.get(scanCode, 0)
+        return bool(self._dots_down & bit)
 
     def _on_key_down(self, vkCode, scanCode, extended, injected):
         if injected or self._paused_by:
             return self._old_kd(vkCode, scanCode, extended, injected)
-        # 有修飾鍵（Ctrl / Alt / Win）時完全放行，不干擾快捷鍵
+        # 有修飾鍵（Ctrl / Alt / Win / NVDA 鍵）時完全放行，不干擾快捷鍵
         if self._has_modifier():
+            if self._key_held(scanCode):
+                return False   # 先按著點字鍵才按修飾鍵：重複訊號不當成快捷鍵
             return self._old_kd(vkCode, scanCode, extended, injected)
         # Space：有模式時攔截；一般輸入法時完全放行給 IME（用掃描碼比對，見上方說明）
         if scanCode == SCAN_SPACE:
@@ -1451,15 +1474,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def _on_key_up(self, vkCode, scanCode, extended, injected):
         if injected:
             return self._old_ku(vkCode, scanCode, extended, injected)
-        # 有修飾鍵時完全放行
-        if self._has_modifier():
-            return self._old_ku(vkCode, scanCode, extended, injected)
         if scanCode in (SCAN_SPACE, SCAN_A, SCAN_SEMI) or scanCode in _BRL_KEY_SCAN:
             bit = {SCAN_A: 1 << 6, SCAN_SEMI: 1 << 7}.get(scanCode) or _BRL_KEY_SCAN.get(scanCode, 0)
-            pressed = self._space_down if scanCode == SCAN_SPACE else bool(self._dots_down & bit)
-            if not pressed:
-                # 按下時沒被攔截（例如當時是一般輸入法），放開也照常放行
+            if not self._key_held(scanCode):
+                # 按下時沒被攔截（例如當時是一般輸入法、或是快捷鍵），放開也照常放行
                 return self._old_ku(vkCode, scanCode, extended, injected)
+            if self._has_modifier():
+                # 按著點字鍵時又按了修飾鍵：這一方作廢，只清按鍵狀態
+                # （不清的話會以為鍵還按著，下一方多出點）
+                self._chord_fired = True
             if scanCode == SCAN_SPACE:
                 self._chord_key_up(space=True)
             else:
@@ -1542,15 +1565,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     queueHandler.eventQueue,
                     self._nemeth_flush)
                 return
-            if self._eng_buf:
-                queueHandler.queueFunction(
-                    queueHandler.eventQueue,
-                    self._eng_flush_and_space)
-            else:
-                # 緩衝空：送真實 VK_SPACE（核取方塊等控制項需要）
-                queueHandler.queueFunction(
-                    queueHandler.eventQueue,
-                    _send_vk, VK_SPACE, 0x39)
+            # 有沒有組字等輪到時才判斷：前面的方可能還在佇列裡
+            queueHandler.queueFunction(queueHandler.eventQueue, self._eng_space)
             return
 
         if self._mode == MODE_BRL_UNICODE:
@@ -1605,6 +1621,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if bits == 64:    # 點7
             if self._mode == MODE_SUODIAN and self._sd_cancel():
                 return
+            if self._mode in _ENG_MODES:
+                queueHandler.queueFunction(queueHandler.eventQueue, self._eng_backspace)
+                return
             queueHandler.queueFunction(
                 queueHandler.eventQueue,
                 _send_vk, 0x08, 0x0E)   # VK_BACK, scan=0x0E
@@ -1626,19 +1645,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return
             # 方案B：不走 brailleInput.handler，改用自己的緩衝 + KEYEVENTF_UNICODE
             # 不呼叫任何 SendInput VK，IME 根本收不到按鍵，不會產生組字框
-            self._eng_buf.append(bits)
-            log.debug(f'6d-IME: eng_buf append bits={bits:#04x}  contracted={self._eng_contracted}')
-            if not self._eng_contracted:
-                # 非縮寫表（comp8、UEB G1）：每格立即翻譯上字，行為同 brailleInput.handler
-                queueHandler.queueFunction(
-                    queueHandler.eventQueue,
-                    self._eng_translate, False)
-            else:
-                # 縮寫表（UEB G2）：累積到空白鍵再 flush（_process_space 負責）
-                # 語音回饋：報讀點字格
-                queueHandler.queueFunction(
-                    queueHandler.eventQueue,
-                    self._eng_report_cell, bits)
+            # 緩衝與組字游標都在主執行緒改（游標定位鍵也在那裡移動游標）
+            queueHandler.queueFunction(queueHandler.eventQueue, self._eng_insert, bits)
             return
         elif self._mode == MODE_BRL_UNICODE:
             # 直接輸出 Unicode 點字字元 U+2800+bits
@@ -1988,141 +1996,146 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     # ── 送出 ──────────────────────────────────────────────
 
-    def _eng_translate(self, end_word: bool):
-        """方案B 核心翻譯函式，完整複製 brailleInput._translate 的邏輯。
+    # 組字（UEB 二級的整個字、UEB 一級的數字記號等還沒變成文字的方）比照 NVDA 的 brailleInput：
+    # 游標放在 brailleInput.handler.untranslatedCursorPos，點字顯示器照它畫游標，
+    # 游標定位鍵按在組字區時 NVDA 也是改它，所以插入、刪除前都要先讀回來。
+    # 下面的函式都在主執行緒（eventQueue）執行。
 
-        使用 dotsIO 模式（cell | 0x8000）搭配 louis.backTranslate，
-        與 NVDA 原生行為完全一致。翻譯出的新文字用 KEYEVENTF_UNICODE 送出。
-        翻譯後同步更新 brailleInput.handler.untranslatedBraille 與 updateDisplay()，
-        使點字顯示器顯示正在輸入的未送出格（與 NVDA 原生輸入相同的視覺回饋）。
+    def _eng_clear(self):
+        self._eng_buf      = []
+        self._eng_buf_text = ''
+        self._eng_start    = 0
 
-        @param end_word: True 表示空白鍵觸發（清緩衝），False 表示一般格輸入（非縮寫表用）。
-        """
-        if not self._eng_buf:
-            if end_word:
-                _send_unicode_chars(' ')
-            return
-        if not self._eng_table_path:
-            log.warning('6d-IME: _eng_translate 呼叫時 eng_table_path 為空')
-            return
+    def _eng_pending_text(self) -> str:
+        """組字區的 Unicode 點字"""
+        return ''.join(chr(0x2800 + b) for b in self._eng_buf[self._eng_start:])
 
-        LOUIS_DOTS_IO_START = 0x8000
-        data = ''.join(chr(cell | LOUIS_DOTS_IO_START) for cell in self._eng_buf)
-        mode = louis.dotsIO | louis.noUndefinedDots
+    def _eng_cursor(self) -> int:
+        """組字游標（在第幾方前面）。顯示的不是我們的組字區時（例如換焦點時被 NVDA 清掉）當作在最後。"""
+        pending = self._eng_pending_text()
+        handler = brailleInput.handler
+        if pending and handler.untranslatedBraille == pending:
+            return max(0, min(handler.untranslatedCursorPos, len(pending)))
+        return len(pending)
+
+    def _eng_sync_display(self, cursor: int = 0):
+        """組字區與游標交給 NVDA，更新點字顯示器。組字區是空的就清除顯示。"""
         try:
-            result = louis.backTranslate(
-                self._eng_table_path + ['braille-patterns.cti'],
-                data,
-                mode=mode,
-            )
-            full_text = result[0] if isinstance(result, (tuple, list)) else result
-        except Exception:
-            log.debug('6d-IME: louis.backTranslate 失敗', exc_info=True)
-            self._error_beep()
-            return
-
-        log.debug(f'6d-IME: _eng_translate end_word={end_word} full={full_text!r}')
-
-        if end_word:
-            if self._eng_contracted:
-                # 縮寫表（G2）end_word：各格沒有即時送出，現在一次送整個單字
-                if full_text:
-                    _send_unicode_chars(full_text)
-            # 非縮寫表（comp8/G1）end_word：各格已即時送出，不重複送，只清緩衝送空格
-            self._eng_buf      = []
-            self._eng_buf_text = ''
-            self._eng_sync_display(untranslated_bits=[])
-            _send_unicode_chars(' ')
-        else:
-            # 非縮寫表每格：增量翻譯，只送出比上次多的部分
-            old_text_len = len(self._eng_buf_text)
-            self._eng_buf_text = full_text
-            new_text = full_text[old_text_len:]
-            if new_text:
-                _send_unicode_chars(new_text)
-                self._eng_sync_display(untranslated_bits=[])
-            else:
-                # 沒有產生文字（如數字符號 number sign）：報讀點字格
-                import config as _config
-                if _config.conf["keyboard"]["speakTypedCharacters"]:
-                    brailleInput.speakDots(self._eng_buf[-1])
-                self._eng_sync_display(untranslated_bits=self._eng_buf)
-
-    def _eng_report_cell(self, bits: int):
-        """縮寫表（UEB G2）每格的語音＋顯示回饋。
-        完整複製 brailleInput._reportUntranslated + _reportContractedCell 的邏輯：
-        用 partialTrans 模式翻譯目前整個 buf，取出比上次多出的文字部分，
-        唸出對應字母或單字（例如 ⠪ → "o w"，⠐⠅ → "k n o w"）。
-        若沒有產生文字（如數字符號），才 fallback 到 speakDots。
-        """
-        import config as _config
-        if not _config.conf["keyboard"]["speakTypedCharacters"]:
-            # 使用者關閉「輸入時唸出字元」：只更新顯示，不語音
-            self._eng_sync_display(untranslated_bits=self._eng_buf)
-            return
-
-        reported = self._eng_report_contracted_cell()
-        if not reported:
-            brailleInput.speakDots(bits)
-        self._eng_sync_display(untranslated_bits=self._eng_buf)
-
-    def _eng_report_contracted_cell(self) -> bool:
-        """對目前 _eng_buf 做 partialTrans 翻譯，取出新增文字並語音播報。
-        複製 brailleInput._reportContractedCell 的核心邏輯，
-        但完全使用插件自己的 _eng_buf / _eng_buf_text，不碰 handler 的內部狀態。
-
-        @return: True 若成功播報文字，False 若沒有新文字（需 fallback 到 speakDots）。
-        """
-        if not self._eng_table_path or not self._eng_buf:
-            return False
-        LOUIS_DOTS_IO_START = 0x8000
-        data = ''.join(chr(cell | LOUIS_DOTS_IO_START) for cell in self._eng_buf)
-        try:
-            result = louis.backTranslate(
-                self._eng_table_path + ['braille-patterns.cti'],
-                data,
-                mode=louis.dotsIO | louis.noUndefinedDots | louis.partialTrans,
-            )
-            new_full_text = result[0] if isinstance(result, (tuple, list)) else result
-        except Exception:
-            log.debug('6d-IME: _eng_report_contracted_cell backTranslate 失敗', exc_info=True)
-            return False
-
-        old_text_len = len(self._eng_buf_text)
-
-        # 若前面的文字被這格改變了（縮寫擴展），不做猜測（與 NVDA 行為一致）
-        if self._eng_buf_text and new_full_text[:old_text_len] != self._eng_buf_text:
-            # 前段文字已改變：更新 buf_text 但不播報
-            self._eng_buf_text = new_full_text
-            return False
-
-        new_text = new_full_text[old_text_len:]
-        # 更新 partial 翻譯結果到 buf_text（供下一格做增量比對）
-        self._eng_buf_text = new_full_text
-
-        if new_text:
-            # 逐字元空格分隔播報，例如 "o w" 或 "know"
-            speech.speakMessage(' '.join(new_text))
-            return True
-        return False
-
-    def _eng_sync_display(self, untranslated_bits: list):
-        """把 untranslated_bits 寫入 brailleInput.handler.untranslatedBraille，
-        並觸發 updateDisplay()，讓點字顯示器顯示正在輸入的點字格。
-
-        untranslated_bits 為空時清除顯示（送出後或清緩衝後）。
-        """
-        try:
-            brailleInput.handler.untranslatedBraille = ''.join(
-                chr(0x2800 + b) for b in untranslated_bits
-            )
+            pending = self._eng_pending_text()
+            brailleInput.handler.untranslatedBraille = pending
+            # 清空時一定要歸零，不然之後 NVDA 自己的點字輸入會從錯的位置開始
+            brailleInput.handler.untranslatedCursorPos = min(cursor, len(pending))
             brailleInput.handler.updateDisplay()
         except Exception:
             log.debug('6d-IME: _eng_sync_display 失敗', exc_info=True)
 
-    def _eng_flush_and_space(self):
-        """縮寫表模式：空白鍵時翻譯整個緩衝並送出，再送空格。"""
-        self._eng_translate(True)
+    def _eng_back_translate(self, cells, partial=False):
+        """點字 → 文字；失敗回傳 None。用 dotsIO 模式（cell | 0x8000），與 NVDA 原生行為一致。"""
+        if not self._eng_table_path:
+            log.warning('6d-IME: eng_table_path 為空')
+            return None
+        if not cells:
+            return ''
+        LOUIS_DOTS_IO_START = 0x8000
+        mode = louis.dotsIO | louis.noUndefinedDots
+        if partial:
+            mode |= louis.partialTrans
+        try:
+            result = louis.backTranslate(
+                self._eng_table_path + ['braille-patterns.cti'],
+                ''.join(chr(cell | LOUIS_DOTS_IO_START) for cell in cells),
+                mode=mode,
+            )
+        except Exception:
+            log.debug('6d-IME: louis.backTranslate 失敗', exc_info=True)
+            return None
+        return result[0] if isinstance(result, (tuple, list)) else result
+
+    def _eng_insert(self, bits: int):
+        """在組字游標的位置加一方。"""
+        if self._mode not in _ENG_MODES:
+            return
+        cursor = self._eng_cursor()
+        pos = self._eng_start + cursor
+        self._eng_buf.insert(pos, bits)
+        log.debug(f'6d-IME: eng_buf insert bits={bits:#04x} pos={pos} contracted={self._eng_contracted}')
+        if self._eng_contracted:
+            # 縮寫表（UEB G2）：累積到空白鍵再送出
+            self._eng_report_cell(pos)
+            self._eng_sync_display(cursor + 1)
+            return
+        # 非縮寫表（comp8、UEB G1）：每格立即翻譯，只送出比上次多的部分
+        full_text = self._eng_back_translate(self._eng_buf)
+        if full_text is None:
+            self._error_beep()
+            self._eng_sync_display(cursor + 1)
+            return
+        new_text = full_text[len(self._eng_buf_text):]
+        self._eng_buf_text = full_text
+        if new_text:
+            self._eng_start = len(self._eng_buf)
+            _send_unicode_chars(new_text)
+            self._eng_sync_display()
+        else:
+            # 沒有產生文字（如數字符號 number sign）：報讀點字格
+            import config as _config
+            if _config.conf["keyboard"]["speakTypedCharacters"]:
+                brailleInput.speakDots(bits)
+            self._eng_sync_display(cursor + 1)
+
+    def _eng_backspace(self):
+        """點7：組字中刪掉游標前一方並念點位；沒有組字時才對程式送 Backspace。"""
+        pending = len(self._eng_buf) - self._eng_start
+        if self._nemeth_sub or not pending:
+            _send_vk(0x08, 0x0E)   # VK_BACK, scan=0x0E
+            return
+        cursor = self._eng_cursor()
+        if not cursor:
+            # 游標在組字最前面：不能刪到文件裡的字
+            self._error_beep_now()
+            return
+        cell = self._eng_buf.pop(self._eng_start + cursor - 1)
+        brailleInput.speakDots(cell)
+        self._eng_sync_display(cursor - 1)
+
+    def _eng_report_cell(self, pos: int):
+        """縮寫表（UEB G2）念出第 pos 方多出來的字母（例如 ⠪ → "o w"）。
+        跟 brailleInput._reportContractedCell 一樣用 partialTrans 猜；
+        前面的文字被這一方改變、或沒有新文字（例如數字符號）時念點位。"""
+        import config as _config
+        if not _config.conf["keyboard"]["speakTypedCharacters"]:
+            return
+        old_text = self._eng_back_translate(self._eng_buf[:pos], partial=True)
+        new_text = self._eng_back_translate(self._eng_buf[:pos + 1], partial=True)
+        if old_text is not None and new_text and new_text.startswith(old_text) and new_text != old_text:
+            # 逐字元空格分隔播報，例如 "o w"
+            speech.speakMessage(' '.join(new_text[len(old_text):]))
+        else:
+            brailleInput.speakDots(self._eng_buf[pos])
+
+    def _eng_flush(self) -> bool:
+        """送出組字中的字，不加空白。游標在中間也送整個字。翻譯失敗時保留組字、回傳 False。"""
+        if not self._eng_buf:
+            return True
+        if self._eng_contracted:
+            text = self._eng_back_translate(self._eng_buf)
+            if text is None:
+                self._error_beep_now()
+                return False
+            if text:
+                _send_unicode_chars(text)
+        # 非縮寫表各格已即時送出，只清緩衝
+        self._eng_clear()
+        self._eng_sync_display()
+        return True
+
+    def _eng_space(self):
+        """空白鍵：送出組字中的字，再送空白。"""
+        if not self._eng_buf:
+            # 緩衝空：送真實 VK_SPACE（核取方塊等控制項需要）
+            _send_vk(VK_SPACE, 0x39)
+        elif self._eng_flush():
+            _send_unicode_chars(' ')
 
     def _send_daqian_seq(self, seq: str):
         for ch in seq:
@@ -2146,11 +2159,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def _nemeth_sub_enter(self):
         """進入 Nemeth 子模式：先清掉目前 eng_buf，再報「數學」。"""
         if self._eng_buf:
-            # 電腦點字每格都已即時送出，只要清緩衝；不能呼叫 _eng_translate(False)，
-            # 沒有新文字時它會把最後一格的點位念出來（多念「點字鍵 1」）
-            self._eng_buf      = []
-            self._eng_buf_text = ''
-            self._eng_sync_display(untranslated_bits=[])
+            # 電腦點字每格都已即時送出，只要清緩衝
+            self._eng_clear()
+            self._eng_sync_display()
         self._nemeth_sub = True
         self._nemeth_buf = []
         ui.message('數學')
