@@ -38,6 +38,7 @@ import louis
 import queueHandler
 import speech
 import ui
+import inputCore
 import keyboardHandler
 import winInputHook
 import wx
@@ -261,6 +262,24 @@ SCAN_SPACE = 0x39
 SCAN_A     = 0x1E   # A = 點7（Backspace）
 SCAN_SEMI  = 0x27   # ; = 點8（Enter）
 VK_SPACE = 0x20
+
+# 按住空白、點一下點1／4／3／6 → 上下左右（跟 NVDA 對多數點字顯示器的預設相同），只有電腦鍵盤用
+_ARROW_DOTS = {1 << 0: 'upArrow', 1 << 3: 'downArrow', 1 << 2: 'leftArrow', 1 << 5: 'rightArrow'}
+# 按住空白、按點3456／點146 → nemethWord 的輸入框／念算式（跟它在點字顯示器上的快速鍵相同），只有電腦鍵盤用
+_NEMETH_WORD_DOTS = {0b111100: 'NVDA+alt+w', 0b101001: 'NVDA+alt+shift+w'}
+_NEMETH_WORD_APPS = {'winword', 'soffice'}
+
+
+def _nemeth_word_ready():
+    """nemethWord 有在執行，而且焦點在 Word 或 LibreOffice。"""
+    try:
+        import api
+        if api.getFocusObject().appModule.appName not in _NEMETH_WORD_APPS:
+            return False
+        return any(type(p).__module__.split('.')[-1] == 'nemethWord'
+                   for p in list(globalPluginHandler.runningPlugins))
+    except Exception:
+        return False
 
 
 # ═══════════════════════════════════════════════════════════
@@ -610,6 +629,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._space_down    = False   # 空白鍵目前是否按下
         self._chord_dots    = 0       # 這次和弦累積的點
         self._chord_space   = False   # 這次和弦有沒有空白鍵
+        self._chord_space_first = False   # 這次和弦的第一個點按下時，空白鍵已經按著
         self._chord_fired   = False   # 空白＋點組合已經執行過（避免放開時又送一次）
 
         # 進入注音模式時若自動切到微軟注音，記住原本的輸入法，離開 6d-IME 時切回去
@@ -1497,6 +1517,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def _chord_key_down(self, bit=0, space=False):
         if self._chord_fired:
+            if self._space_down if space else self._dots_down & bit:
+                return   # 按住不放的重複訊號，不是新的一組（不然放開空白時會多送一個空白）
             # 組合已執行過、還有鍵按著：從目前按著的鍵重新開始一組
             self._chord_fired = False
             self._chord_dots  = self._dots_down
@@ -1505,6 +1527,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self._space_down  = True
             self._chord_space = True
         else:
+            if not self._chord_dots:
+                self._chord_space_first = self._space_down
             self._dots_down  |= bit
             self._chord_dots |= bit
 
@@ -1519,8 +1543,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self._chord_dots, self._chord_space, self._chord_fired = 0, False, False
             return
         if self._chord_space and self._chord_dots and not self._chord_fired:
+            space_held = (self._chord_space_first and self._space_down
+                          and self._mode != MODE_SUODIAN)
+            nemeth = (space_held and self._chord_dots in _NEMETH_WORD_DOTS
+                      and _nemeth_word_ready())
+            if nemeth and self._dots_down:
+                return   # 等點字鍵全部放開：那時空白還按著才算（點3456 也是數字記號，打快時會重疊）
             self._chord_fired = True
-            self._space_chord(self._chord_dots)
+            # 方向鍵要「先按住空白、點鍵先放開」：打快時空白和前後的字重疊，先按的會先放開，不會符合
+            if nemeth:
+                self._nemeth_word_key(_NEMETH_WORD_DOTS[self._chord_dots])
+            elif space_held and not self._dots_down and self._chord_dots in _ARROW_DOTS:
+                self._arrow_key(_ARROW_DOTS[self._chord_dots])
+            else:
+                self._space_chord(self._chord_dots)
         if self._dots_down == 0 and not self._space_down:
             if not self._chord_fired:
                 if self._chord_dots:
@@ -1528,6 +1564,60 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 elif self._chord_space:
                     self._process_space()
             self._chord_dots, self._chord_space, self._chord_fired = 0, False, False
+
+    def _arrow_key(self, name):
+        """按住空白＋點1／4／3／6 的方向鍵（縮點模式不用：空白＋點是一聲、輕聲）。"""
+        if ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000:   # 按著 Shift → 選取
+            name = 'shift+' + name
+        if self._mode in _ENG_MODES:
+            queueHandler.queueFunction(queueHandler.eventQueue, self._eng_key, name)
+            return
+        # 注音音節打到一半：跟按真的方向鍵一樣，嗶一聲、清掉記錄，按鍵交給輸入法
+        if self._brl_buf or self._punct_buf:
+            self._error_beep()
+            self._brl_buf   = ''
+            self._punct_buf = []
+        queueHandler.queueFunction(queueHandler.eventQueue, self._emulate_key, name)
+
+    def _nemeth_word_key(self, name):
+        """按住空白＋點3456／點146：先確定組字中的字，再叫 nemethWord。"""
+        if self._nemeth_sub:
+            self._error_beep()
+            return
+        if self._mode in _ENG_MODES:
+            queueHandler.queueFunction(queueHandler.eventQueue, self._eng_key, name)
+            return
+        composing = self._mode in _ZH_MODES and self._ime_composing
+        # 注音組字中：送 Enter 確定，跟切換模式一樣
+        queueHandler.queueFunction(queueHandler.eventQueue, self._flush_before_mode_change)
+        if composing:
+            # 等輸入法把字放進文件，nemethWord 才拿得到對的游標位置
+            wx.CallAfter(wx.CallLater, 200, self._emulate_key, name)
+        else:
+            queueHandler.queueFunction(queueHandler.eventQueue, self._emulate_key, name)
+
+    @staticmethod
+    def _emulate_key(name):
+        """跟點字顯示器的快速鍵一樣交給 NVDA：方向鍵會念出移到的字或行，瀏覽模式也能用。"""
+        inputCore.manager.emulateGesture(keyboardHandler.KeyboardInputGesture.fromName(name))
+
+    def _eng_key(self, name):
+        """英文模式：組字中左右鍵移動組字游標並念那一方；其他時候先送出組字再執行。"""
+        if self._nemeth_sub:
+            self._error_beep_now()
+            return
+        pending = len(self._eng_buf) - self._eng_start
+        if pending and name in ('leftArrow', 'rightArrow'):
+            cursor = self._eng_cursor() + (1 if name == 'rightArrow' else -1)
+            if not 0 <= cursor <= pending:
+                self._error_beep_now()
+                return
+            self._eng_sync_display(cursor)
+            if cursor < pending:
+                self._eng_report_cell(self._eng_start + cursor, always=True)
+            return
+        if self._eng_flush():
+            self._emulate_key(name)
 
     def _space_chord(self, dots):
         """空白＋點（鍵盤和點顯器共用）。空白＋點456／4568 切換模式（縮點規則 v0.3 起一聲不加空白，
@@ -2098,12 +2188,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         brailleInput.speakDots(cell)
         self._eng_sync_display(cursor - 1)
 
-    def _eng_report_cell(self, pos: int):
+    def _eng_report_cell(self, pos: int, always=False):
         """縮寫表（UEB G2）念出第 pos 方多出來的字母（例如 ⠪ → "o w"）。
         跟 brailleInput._reportContractedCell 一樣用 partialTrans 猜；
         前面的文字被這一方改變、或沒有新文字（例如數字符號）時念點位。"""
         import config as _config
-        if not _config.conf["keyboard"]["speakTypedCharacters"]:
+        if not always and not _config.conf["keyboard"]["speakTypedCharacters"]:
             return
         old_text = self._eng_back_translate(self._eng_buf[:pos], partial=True)
         new_text = self._eng_back_translate(self._eng_buf[:pos + 1], partial=True)
